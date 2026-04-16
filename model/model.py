@@ -13,7 +13,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 from torch.utils.checkpoint import checkpoint
-from .modified_resnet import ModifiedResNet
+from .modified_resnet import ModifiedResNet,ModifiedResNetMHC
 from .transformer import LayerNormFp32, LayerNorm, QuickGELU, Attention, VisionTransformer, TextTransformer
 
 
@@ -84,7 +84,7 @@ def _build_vision_tower(
     act_layer = QuickGELU if quick_gelu else nn.GELU
     if isinstance(vision_cfg.layers, (tuple, list)):
         vision_heads = vision_cfg.width * 32 // vision_cfg.head_width
-        visual = ModifiedResNet(
+        visual = ModifiedResNetMHC(
             layers=vision_cfg.layers,
             output_dim=embed_dim,
             heads=vision_heads,
@@ -364,7 +364,7 @@ def build_model_from_openai_state_dict(
         state_dict.pop(key, None)
 
     convert_weights_to_fp16(model)  # OpenAI state dicts are partially converted to float16
-    model.load_state_dict(state_dict)
+    model.load_state_dict(state_dict,strict=False)
     return model.eval()
 
 

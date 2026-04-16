@@ -21,7 +21,10 @@ from forward_utils import (
     calculate_seg_loss,
 )
 import warnings
-
+from arcface import ArcFace
+from cosface import  CosFace
+from segment_anything import sam_model_registry
+from model.robust_warpper import MedSAM_AACLIP_Wrapper
 warnings.filterwarnings("ignore")
 
 cpu_num = 4
@@ -97,6 +100,7 @@ def train_text_adapter(
             # backward
             optimizer.zero_grad()
             loss.backward()
+
             optimizer.step()
             loss_list.append(loss.item())
             # scheduler.step()
@@ -126,6 +130,9 @@ def train_image_adapter(
     image_epoch: int,
     img_size: int,
     logger: logging.Logger,
+    archead:nn.Module,
+    text_prototypes:torch.Tensor,
+    class_to_idx: dict,
 ):
     for epoch in range(start_epoch, image_epoch):
         logger.info(f"training image epoch {epoch}:")
@@ -134,6 +141,7 @@ def train_image_adapter(
             image = input_data["image"].to(device)
             mask = input_data["mask"].to(device)
             label = input_data["label"].to(device)
+
             B, C, H, W = image.shape
             # forward text
             class_names = input_data["class_name"]
@@ -145,15 +153,23 @@ def train_image_adapter(
             patch_features, det_feature = model(image)
             # calculate similarity and get prediction
             loss = 0.0
-            det_feature = det_feature.unsqueeze(1)
-            cls_preds = torch.matmul(det_feature, epoch_text_feature)[:, 0]
-            loss += F.cross_entropy(cls_preds, label)
+            # det_feature = det_feature.unsqueeze(1)
+            det_feature = F.normalize(det_feature, dim=-1)
+            # cls_preds = torch.matmul(det_feature, epoch_text_feature)[:, 0]
+            # loss += F.cross_entropy(cls_preds, label)
+
+            logits = archead(det_feature, label)
+            loss += F.cross_entropy(logits, label)
             for f in patch_features:
                 # text-image alignment
                 patch_preds = calculate_similarity_map(f, epoch_text_feature, img_size)
                 loss += calculate_seg_loss(patch_preds, mask)  # backward
             optimizer.zero_grad()
             loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.image_adapter.parameters(), max_norm=1.0)
+            torch.nn.utils.clip_grad_norm_(archead.parameters(), max_norm=1.0)
+            if hasattr(model, 'medsam_proj'):
+                torch.nn.utils.clip_grad_norm_(model.medsam_proj.parameters(), max_norm=1.0)
             optimizer.step()
             loss_list.append(loss.item())
             scheduler.step()
@@ -162,6 +178,8 @@ def train_image_adapter(
         model_dict = {
             "epoch": epoch + 1,
             "image_adapter": model.image_adapter.state_dict(),
+            "arcface": archead.state_dict(),
+            "medsam_proj": model.medsam_proj.state_dict(),
             "image_optimizer": optimizer.state_dict(),
         }
         torch.save(model_dict, os.path.join(save_path, "image_adapter.pth"))
@@ -232,6 +250,7 @@ def main():
     # ========================================================
     # load model
     # setup image feature extractor after surgery
+
     clip_surgery = create_model(
         model_name=args.model_name,
         img_size=args.img_size,
@@ -250,14 +269,19 @@ def main():
         require_pretrained=True,
     )
     clip_model.eval()
-    model = AdaptedCLIP(
+    aa_clip = AdaptedCLIP(
         clip_model=clip_model,
         text_adapt_weight=args.text_adapt_weight,
         image_adapt_weight=args.image_adapt_weight,
         text_adapt_until=args.text_adapt_until,
         image_adapt_until=args.image_adapt_until,
         relu=args.relu,
-    ).to(device)
+    )
+    sam_checkpoint = "E:\\postgraduate\\y2024\\workspace\\arcaaclip\\AA-CLIP\\model\\sam_vit_b_01ec64.pth"
+    medsam = sam_model_registry["vit_b"](checkpoint=sam_checkpoint)
+    medsam_image_encoder = medsam.image_encoder
+    model = MedSAM_AACLIP_Wrapper(aa_clip, medsam_image_encoder)
+    model = model.to(device)
     model.eval()
     # set optimizer
     text_optimizer = torch.optim.Adam(
@@ -270,6 +294,7 @@ def main():
         lr=args.image_lr,
         betas=(0.5, 0.999),
     )
+  
     # text_scheduler = MultiStepLR(text_optimizer, milestones=[400], gamma=0.1)
     image_scheduler = MultiStepLR(image_optimizer, milestones=[16000, 32000], gamma=0.5)
     # ========================================================
@@ -342,6 +367,30 @@ def main():
             )
         else:
             text_embeddings = get_adapted_text_embedding(model, args.dataset, device)
+            all_class_names = sorted(text_embeddings.keys())
+            class_to_idx = {c: i for i, c in enumerate(all_class_names)}
+
+            text_prototypes = torch.stack(
+                [text_embeddings[c] for c in all_class_names], dim=0
+            ).to(device)  # [num_classes, C]
+
+            text_prototypes = F.normalize(text_prototypes, dim=-1)
+    image_feat_dim = model.clipmodel.visual.output_dim
+    archead = ArcFace(
+        in_features=image_feat_dim,  # e.g. 768
+        out_features=2,
+        s=30.0,
+        m=0.3,
+    ).to(device)
+    image_optimizer.add_param_group({
+        "params": archead.parameters(),
+        "lr": args.image_lr,  # 一般和 image_adapter 用同一个 lr
+    })
+    image_optimizer.add_param_group({
+        "params": model.medsam_proj.parameters(),
+        "lr": args.image_lr,
+        "weight_decay": 1e-4
+    })
     model = train_image_adapter(
         model=model,
         text_embeddings=text_embeddings,
@@ -354,6 +403,9 @@ def main():
         save_path=args.save_path,
         img_size=args.img_size,
         logger=logger,
+        archead=archead,
+        text_prototypes=text_prototypes,
+        class_to_idx=class_to_idx,
     )
 
 

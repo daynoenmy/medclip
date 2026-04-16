@@ -14,6 +14,7 @@ from torch.utils.data import DataLoader
 from utils import setup_seed, cos_sim
 from model.adapter import AdaptedCLIP
 from model.clip import create_model
+
 from dataset import get_dataset, DOMAINS
 from forward_utils import (
     get_adapted_text_embedding,
@@ -21,6 +22,8 @@ from forward_utils import (
     metrics_eval,
     visualize,
 )
+from segment_anything import sam_model_registry
+from model.robust_warpper import MedSAM_AACLIP_Wrapper
 import warnings
 
 warnings.filterwarnings("ignore")
@@ -123,8 +126,45 @@ def main():
     parser.add_argument("--image_adapt_weight", type=float, default=0.1)
     parser.add_argument("--text_adapt_until", type=int, default=3)
     parser.add_argument("--image_adapt_until", type=int, default=6)
+    parser.add_argument("--medsam_checkpoint", type=str,
+                        default="E:\\postgraduate\\y2024\\workspace\\arcaaclip\\AA-CLIP\\model\\sam_vit_b_01ec64.pth",
+                        help="Path to MedSAM checkpoint")
+    # transformer feature dump
+    parser.add_argument("--dump_transformer", action="store_true", help="print/save transformer feature maps")
+    parser.add_argument("--dump_dir", type=str, default=None, help="dir to save dumped feature maps")
+    parser.add_argument("--dump_attn", action="store_true", help="dump CLS->patch attention heatmaps")
+    parser.add_argument("--dump_tokens", action="store_true", help="dump patch token feature maps")
+    parser.add_argument("--dump_every", type=int, default=1)
+    parser.add_argument("--dump_max_calls", type=int, default=1)
+    parser.add_argument("--dump_layers", type=str, default=None, help="which ViT layers to dump tokens, e.g. 6,12,18,24 or 1-24")
+    parser.add_argument("--dump_attn_layers", type=str, default=None, help="which ViT layers to dump attention, e.g. 6,12,18,24 or 1-24")
 
     args = parser.parse_args()
+
+    def _parse_layers(s):
+        if s is None or str(s).strip() == "":
+            return None
+        s = str(s).strip()
+        # ??: "6,12,18,24" ? "1-24" ??? "1-6,12,24"
+        out = []
+        for part in s.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            if "-" in part:
+                a, b = part.split("-", 1)
+                a = int(a.strip())
+                b = int(b.strip())
+                step = 1 if b >= a else -1
+                out.extend(list(range(a, b + step, step)))
+            else:
+                out.append(int(part))
+        # ?????
+        out = sorted(set(out))
+        return out
+
+    dump_layers = _parse_layers(getattr(args, "dump_layers", None))
+    dump_attn_layers = _parse_layers(getattr(args, "dump_attn_layers", None))
     # ========================================================
     setup_seed(args.seed)
     # check save_path and setting logger
@@ -138,7 +178,7 @@ def main():
     logger.info("args: %s", vars(args))
     # set device
     use_cuda = torch.cuda.is_available()
-    device = torch.device("cuda:0" if use_cuda else "cpu")
+    device = torch.device("cuda:1" if use_cuda else "cpu")
     # ========================================================
     # load model
     # set up model for testing
@@ -150,30 +190,56 @@ def main():
         require_pretrained=True,
     )
     clip_model.eval()
-    model = AdaptedCLIP(
+    dump_attn = args.dump_attn
+    dump_tokens = args.dump_tokens
+    if args.dump_transformer and not (dump_attn or dump_tokens):
+        dump_attn = True
+        dump_tokens = True
+    debug_dir = args.dump_dir
+    if args.dump_transformer and debug_dir is None:
+        debug_dir = os.path.join(args.save_path, "debug_transformer")
+
+    aa_clip = AdaptedCLIP(
         clip_model=clip_model,
         text_adapt_weight=args.text_adapt_weight,
         image_adapt_weight=args.image_adapt_weight,
         text_adapt_until=args.text_adapt_until,
         image_adapt_until=args.image_adapt_until,
         relu=args.relu,
-    ).to(device)
+        debug=args.dump_transformer,
+        debug_dir=debug_dir if args.dump_transformer else None,
+        debug_dump_attn=dump_attn,
+        debug_dump_tokens=dump_tokens,
+        debug_every=args.dump_every,
+        debug_max_calls=args.dump_max_calls,
+        debug_layers=dump_layers,
+        debug_attn_layers=dump_attn_layers,
+    )
+    logger.info(f"Loading MedSAM from {args.medsam_checkpoint} ...")
+    medsam = sam_model_registry["vit_b"](checkpoint=args.medsam_checkpoint)
+    medsam_image_encoder = medsam.image_encoder
+
+    # 3. 使用双分支包装器组装模型，并推送到 GPU
+    model = MedSAM_AACLIP_Wrapper(aa_clip, medsam_image_encoder)
+    model = model.to(device).float()
     model.eval()
     # load checkpoints if exists
     text_file = glob(args.save_path + "/text_adapter.pth")
     assert len(text_file) >= 0, "text adapter checkpoint not found"
     if len(text_file) > 0:
-        checkpoint = torch.load(text_file[0])
+        checkpoint = torch.load(text_file[0],map_location="cpu")
         model.text_adapter.load_state_dict(checkpoint["text_adapter"])
         adapt_text = True
     else:
         adapt_text = False
 
-    files = sorted(glob(args.save_path + "/image_adapter_*.pth"))
+    files = sorted(glob(args.save_path + "/image_adapter*.pth"))
     assert len(files) > 0, "image adapter checkpoint not found"
     for file in files:
-        checkpoint = torch.load(file)
+        checkpoint = torch.load(file,map_location="cpu")
         model.image_adapter.load_state_dict(checkpoint["image_adapter"])
+        if "medsam_proj" in checkpoint: # 兼容老版本 checkpoint
+            model.medsam_proj.load_state_dict(checkpoint["medsam_proj"])
         test_epoch = checkpoint["epoch"]
         logger.info("-----------------------------------------------")
         logger.info("load model from epoch %d", test_epoch)
@@ -244,7 +310,8 @@ def main():
                 domain=DOMAINS[args.dataset],
             )
             df.loc[len(df)] = Series(class_result_dict)
-        df.loc[len(df)] = df.mean()
+        print(df)
+        df.loc[len(df)] = df.mean(numeric_only=True)
         df.loc[len(df) - 1]["class name"] = "Average"
         logger.info("final results:\n%s", df.to_string(index=False, justify="center"))
 

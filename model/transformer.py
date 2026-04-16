@@ -258,6 +258,174 @@ class ResidualAttentionBlock(nn.Module):
         return x, attn
 
 
+class DoublyStochasticProjection(nn.Module):
+    """
+    通过 Sinkhorn-Knopp 算法实现双随机投影。
+    将输入矩阵投影到行和列之和均为 1 的流形上。
+    """
+
+    def __init__(self, num_streams: int, num_iter: int = 20, eps: float = 1e-6, learnable_temperature: bool = False):
+        super().__init__()
+        self.num_iter = num_iter
+        self.eps = eps
+        self.num_streams = num_streams
+
+        # 温度参数：控制分布的平滑度。
+        # 较小的温度会让映射更接近置换矩阵（Permutation Matrix），增强特征的选择性。
+        if learnable_temperature:
+            self.temperature = nn.Parameter(torch.ones(1) * 0.1)
+        else:
+            self.register_buffer('temperature', torch.ones(1) * 0.1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Args:
+            x: 输入张量，形状为 (B, n, n)，其中 n 为 num_streams
+        Returns:
+            双随机矩阵 (B, n, n)
+        """
+        batch_size, n, _ = x.shape
+
+        # 1. 应用温度参数并取指数，确保所有元素非负（类似 Softmax 的预处理）
+        # 这一步将线性输出转化为正矩阵
+        M = torch.exp(x / self.temperature)
+
+        # 2. Sinkhorn-Knopp 迭代
+        # 我们在 log 空间操作可以增加数值稳定性，但标准实现如下：
+        for _ in range(self.num_iter):
+            # 行归一化 (Row normalization)
+            M = M / (M.sum(dim=-2, keepdim=True) + self.eps)
+            # 列归一化 (Column normalization)
+            M = M / (M.sum(dim=-1, keepdim=True) + self.eps)
+
+        return M
+
+
+class MHC_ResidualAttentionBlock(nn.Module):
+    def __init__(
+            self,
+            d_model: int,
+            n_head: int,
+            mlp_ratio: float = 4.0,
+            ls_init_value: float = None,
+            act_layer: Callable = nn.GELU,
+            norm_layer: Callable = nn.LayerNorm,
+            is_cross_attention: bool = False,
+            idx: int = 12,  # 恢复 idx 参数
+            num_streams: int = 4,  # mHC 流数量
+            sinkhorn_iter: int = 20,  # Sinkhorn 迭代次数
+    ):
+        super().__init__()
+
+        self.idx = idx  # 存储层索引
+
+        self.ln_1 = norm_layer(d_model)
+        self.attn = nn.MultiheadAttention(d_model, n_head)
+        self.ls_1 = (
+            LayerScale(d_model, ls_init_value)
+            if ls_init_value is not None
+            else nn.Identity()
+        )
+
+        if is_cross_attention:
+            self.ln_1_kv = norm_layer(d_model)
+
+        self.ln_2 = norm_layer(d_model)
+        mlp_width = int(d_model * mlp_ratio)
+        self.mlp = nn.Sequential(
+            OrderedDict(
+                [
+                    ("c_fc", nn.Linear(d_model, mlp_width)),
+                    ("gelu", act_layer()),
+                    ("c_proj", nn.Linear(mlp_width, d_model)),
+                ]
+            )
+        )
+        self.ls_2 = (
+            LayerScale(d_model, ls_init_value)
+            if ls_init_value is not None
+            else nn.Identity()
+        )
+
+        # --- mHC 核心组件 ---
+        self.num_streams = num_streams
+        # 动态映射投影：根据输入特征生成流混合矩阵
+        self.mapping_projection = nn.Linear(d_model, num_streams * num_streams)
+        # 双随机投影层（需配合你之前的 DoublyStochasticProjection 类）
+        self.sinkhorn = DoublyStochasticProjection(
+            num_streams=num_streams,
+            num_iter=sinkhorn_iter
+        )
+
+    def mhc_connect(self, x: torch.Tensor, identity: torch.Tensor):
+        """
+        x: (L, B, D) - 变换后的路径
+        identity: (L, B, D) - 残差路径
+        """
+        L, B, D = x.shape
+        n = self.num_streams
+
+        # 1. 分流: (L, B, n, D//n)
+        streams = x.view(L, B, n, D // n)
+
+        # 2. 生成动态映射矩阵
+        # 使用 identity 在 L 维度的均值作为上下文 (B, D)
+        ctx = identity.mean(dim=0)
+        mapping_flat = self.mapping_projection(ctx)
+        mapping_matrix = mapping_flat.view(B, n, n)
+
+        # 3. Sinkhorn 投影（流形约束）
+        mapping_matrix = self.sinkhorn(mapping_matrix)
+
+        # 4. 流混合 (Einsum 批次矩阵乘法)
+        # Bnj: 映射矩阵, LBjd: 拆分后的特征流 -> LBnd
+        mixed = torch.einsum('bnj,lbjd->lbnd', mapping_matrix, streams)
+
+        # 5. 合并并返回残差
+        return identity + mixed.reshape(L, B, D)
+
+    def attention(
+            self,
+            q_x: torch.Tensor,
+            k_x: Optional[torch.Tensor] = None,
+            v_x: Optional[torch.Tensor] = None,
+            attn_mask: Optional[torch.Tensor] = None,
+    ):
+        k_x = k_x if k_x is not None else q_x
+        v_x = v_x if v_x is not None else q_x
+        attn_mask = attn_mask.to(q_x.dtype) if attn_mask is not None else None
+        return self.attn(q_x, k_x, v_x, attn_mask=attn_mask)
+
+    def forward(
+            self,
+            q_x: torch.Tensor,
+            k_x: Optional[torch.Tensor] = None,
+            v_x: Optional[torch.Tensor] = None,
+            attn_mask: Optional[torch.Tensor] = None,
+    ):
+        # 处理 Cross-Attention 的归一化
+        k_norm = (
+            self.ln_1_kv(k_x) if hasattr(self, "ln_1_kv") and k_x is not None else None
+        )
+        v_norm = (
+            self.ln_1_kv(v_x) if hasattr(self, "ln_1_kv") and v_x is not None else None
+        )
+
+        # 1. Attention 路径 + mHC 连接
+        tmp_attn, attn = self.attention(
+            q_x=self.ln_1(q_x),
+            k_x=k_norm,
+            v_x=v_norm,
+            attn_mask=attn_mask
+        )
+        x = self.mhc_connect(self.ls_1(tmp_attn), q_x)
+
+        # 2. MLP 路径 + mHC 连接
+        tmp_mlp = self.mlp(self.ln_2(x))
+        x = self.mhc_connect(self.ls_2(tmp_mlp), x)
+
+        return x, attn
+
 class Transformer(nn.Module):
     def __init__(
         self,
@@ -488,6 +656,7 @@ class VisionTransformer(nn.Module):
             return x[:, 0], x[:, 1:]
 
     def forward(self, x: torch.Tensor, out_layers: list):
+       
         # to patches - whether to use dual patchnorm - https://arxiv.org/abs/2302.01327v1
         if self.input_patchnorm:
             # einops - rearrange(x, 'b c (h p1) (w p2) -> b (h w) (c p1 p2)')
@@ -544,10 +713,10 @@ class VisionTransformer(nn.Module):
 
         if self.proj is not None:
             pooled = pooled @ self.proj
-
+        
         if self.output_tokens:
             return pooled, patch_tokens
-
+     
         return pooled, patch_tokens
 
 

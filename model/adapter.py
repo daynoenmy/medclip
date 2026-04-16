@@ -1,8 +1,10 @@
 import torch
 from torch import nn
+import math
+import os
 import torch.nn.functional as F
-from .adapter_modules import SimpleAdapter, SimpleProj
-
+from .adapter_modules import SimpleAdapter, SimpleProj,NAFAdapter
+from .visual import visualize_2d
 class AdaptedCLIP(nn.Module):
     def __init__(
         self,
@@ -25,12 +27,12 @@ class AdaptedCLIP(nn.Module):
         self.levels = levels
 
         layer_adapters = nn.ModuleList(
-            [SimpleAdapter(1024, 1024) for _ in range(image_adapt_until)]
+            [NAFAdapter(1024, 1024) for _ in range(image_adapt_until)]
         )
         seg_proj = nn.ModuleList(
-            [SimpleProj(1024, 768, relu) for _ in range(len(levels))]
+            [NAFAdapter(1024, 768) for _ in range(len(levels))]
         )
-        det_proj = SimpleProj(1024, 768, relu)
+        det_proj = NAFAdapter(1024, 768)
         self.image_adapter = nn.ModuleDict(
             {
                 "layer_adapters": layer_adapters,
@@ -42,6 +44,20 @@ class AdaptedCLIP(nn.Module):
             [SimpleAdapter(768, 768) for _ in range(text_adapt_until)]
             + [SimpleProj(768, 768, relu=True)]
         )
+
+        # -------------------------
+        # Transformer ??/?????
+        # -------------------------
+        self.debug = bool(kwargs.get("debug", False))
+        self.debug_dir = kwargs.get("debug_dir", None)  # e.g. args.save_path/debug_transformer
+        self.debug_every = int(kwargs.get("debug_every", 1))
+        self.debug_max_calls = int(kwargs.get("debug_max_calls", 1))
+        self.debug_dump_tokens = bool(kwargs.get("debug_dump_tokens", True))
+        self.debug_dump_attn = bool(kwargs.get("debug_dump_attn", True))
+        self.debug_layers = kwargs.get("debug_layers", None)
+        self.debug_attn_layers = kwargs.get("debug_attn_layers", None)
+        self._debug_call_idx = 0
+
         self._init_weights_()
 
     def _init_weights_(self):
@@ -64,7 +80,18 @@ class AdaptedCLIP(nn.Module):
         else:
             raise ValueError("modality must be visual")
 
-    def forward(self, x):
+    def forward(self, x,external_tokens=None):
+        self._debug_call_idx += 1
+        do_debug = (
+            self.debug
+            and (self._debug_call_idx - 1) % max(self.debug_every, 1) == 0
+            and self._debug_call_idx <= max(self.debug_max_calls, 1)
+        )
+
+        debug_dir = self.debug_dir
+        if do_debug and debug_dir is not None:
+            os.makedirs(debug_dir, exist_ok=True)
+
         x = self.image_encoder.conv1(x)
         x = x.reshape(x.shape[0], x.shape[1], -1)
         x = x.permute(0, 2, 1)
@@ -79,8 +106,13 @@ class AdaptedCLIP(nn.Module):
             ],
             dim=1,
         )
-        x = x + self.image_encoder.positional_embedding.to(x.dtype)
 
+        x = x + self.image_encoder.positional_embedding.to(x.dtype)
+        if external_tokens is not None:
+            # x 的 shape 是 [B, 577, 1024] (1个CLS + 576个Patch)
+            # external_tokens 的 shape 是 [B, 576, 1024]
+            # 仅对 Patch Token 进行融合，不干扰 CLS Token
+            x[:, 1:, :] = x[:, 1:, :] + external_tokens.to(x.dtype)
         x = self.image_encoder.patch_dropout(x)
         x = self.image_encoder.ln_pre(x)
 
@@ -89,6 +121,36 @@ class AdaptedCLIP(nn.Module):
         tokens = []
         for i in range(24):
             x, attn = self.image_encoder.transformer.resblocks[i](x, attn_mask=None)
+
+            # -------- debug: attention map (CLS -> patches) --------
+            if do_debug and self.debug_dump_attn and attn is not None and torch.is_tensor(attn) and attn.dim() == 3:
+                attn_layers = self.debug_attn_layers if self.debug_attn_layers is not None else self.levels
+                layer_id = i + 1
+                if layer_id in attn_layers:
+                    B = x.shape[1]
+                    if attn.shape[0] == B:
+                        attn_bts = attn
+                    elif attn.shape[1] == B:
+                        attn_bts = attn.permute(1, 0, 2)
+                    else:
+                        attn_bts = None
+
+                    if attn_bts is not None and attn_bts.shape[1] >= 1 and attn_bts.shape[2] >= 2:
+                        cls_to_patch = attn_bts[:, 0, 1:]
+                        N = cls_to_patch.shape[-1]
+                        H = int(math.sqrt(N))
+                        if H * H == N:
+                            attn_map = cls_to_patch[0].reshape(H, H)
+                            print(
+                                f"[DBG][ViT-Attn][L{layer_id}] attn_map shape={tuple(attn_map.shape)} "
+                                f"min={attn_map.min().item():.4g} max={attn_map.max().item():.4g} "
+                                f"mean={attn_map.mean().item():.4g} std={attn_map.std().item():.4g}"
+                            )
+                            if debug_dir is not None:
+                                attn_token = attn_map.reshape(1, H * H, 1)
+                                attn_png = os.path.join(debug_dir, f"vit_attn_cls_L{layer_id}.png")
+                                visualize_2d(attn_token, save_path=attn_png, index=layer_id, resize_hw=(256, 256))
+
             if i < self.image_adapt_until:
                 adapt_out = self.image_adapter["layer_adapters"][i](x)
                 adapt_out = (
@@ -107,6 +169,21 @@ class AdaptedCLIP(nn.Module):
             self.image_adapter["seg_proj"][i](t) for i, t in enumerate(tokens)
         ]
         seg_tokens = [F.normalize(t, dim=-1) for t in seg_tokens]
+        if do_debug and self.debug_dump_tokens:
+            dump_layers = self.debug_layers if self.debug_layers is not None else self.levels
+            for idx_in_list, layer_id in enumerate(self.levels):
+                if layer_id not in dump_layers:
+                    continue
+                t = seg_tokens[idx_in_list]
+                print(
+                    f"[DBG][ViT-Tokens][L{layer_id}] seg_tokens shape={tuple(t.shape)} "
+                    f"min={t.min().item():.4g} max={t.max().item():.4g} "
+                    f"mean={t.mean().item():.4g} std={t.std().item():.4g}"
+                )
+                if debug_dir is not None:
+                    png = os.path.join(debug_dir, f"vit_tokens_mean_L{layer_id}.png")
+                    visualize_2d(t, save_path=png, index=layer_id, resize_hw=(256, 256))
+
         det_token = self.image_adapter["det_proj"](tokens[-1])
         det_token = F.normalize(det_token, dim=-1).mean(1)
         return seg_tokens, det_token

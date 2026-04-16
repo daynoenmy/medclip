@@ -44,6 +44,154 @@ def freeze_batch_norm_2d(module, module_match={}, name=''):
     return res
 
 
+class MHCMixer(nn.Module):
+    def __init__(self, n_streams=4, sinkhorn_iter=3):
+        super().__init__()
+        self.n = n_streams
+        self.sinkhorn_iter = sinkhorn_iter
+        # 初始化混合矩阵 H，论文建议使用接近恒等矩阵或平均分布
+        h = torch.full((n_streams, n_streams), 0.1)
+        h.fill_diagonal_(0.9)
+        self.h_weight = nn.Parameter(torch.log(h))
+
+    def get_constrained_h(self):
+        # 核心：将矩阵投影到双斯托卡斯蒂克流形 (Birkhoff Polytope)
+        # 确保每行每列之和为 1，且非负
+        W = torch.exp(self.h_weight)
+        for _ in range(self.sinkhorn_iter):
+            W = W / (W.sum(dim=1, keepdim=True) + 1e-6)  # 行归一化
+            W = W / (W.sum(dim=0, keepdim=True) + 1e-6)  # 列归一化
+        return W
+
+    def forward(self, streams, fx):
+        """
+        streams: [B, n_streams, C, H, W] - 多条并行残差流
+        fx: [B, C, H, W] - 当前层的非线性变换输出
+        """
+        H_mat = self.get_constrained_h()
+
+        # 1. 混合现有的并行流：streams = H @ streams
+        # 使用 einsum 快速处理多维混合
+        mixed_streams = torch.einsum('ij,bjchw->bichw', H_mat, streams)
+
+        # 2. 将当前层的输出 fx 注入到所有流中
+        # 论文中 fx 被加到每一个流状态里
+        new_streams = mixed_streams + fx.unsqueeze(1)
+
+        return new_streams
+
+
+class mHCBottleneck(nn.Module):
+    expansion = 4
+
+    def __init__(self, inplanes, planes, stride=1, n_streams=4):
+        super().__init__()
+        self.n_streams = n_streams
+
+        # 卷积部分保持不变
+        self.conv1 = nn.Conv2d(inplanes, planes, 1, bias=False)
+        self.bn1 = nn.BatchNorm2d(planes)
+        self.conv2 = nn.Conv2d(planes, planes, 3, padding=1, bias=False)
+        self.bn2 = nn.BatchNorm2d(planes)
+        self.conv3 = nn.Conv2d(planes, planes * self.expansion, 1, bias=False)
+        self.bn3 = nn.BatchNorm2d(planes * self.expansion)
+        self.relu = nn.ReLU(inplace=True)
+        self.avgpool = nn.AvgPool2d(stride) if stride > 1 else nn.Identity()
+
+        # 用于下采样时的流对齐（如果步长>1）
+        self.downsample = None
+        if stride > 1 or inplanes != planes * self.expansion:
+            self.downsample = nn.Sequential(
+                nn.AvgPool2d(stride),
+                nn.Conv2d(inplanes, planes * self.expansion, 1, bias=False),
+                nn.BatchNorm2d(planes * self.expansion)
+            )
+
+        # 每个 Block 拥有自己的 mHC 混合器
+        self.mhc_mixer = MHCMixer(n_streams=n_streams)
+
+    def forward(self, streams):
+        # streams: [B, n, C, H, W]
+
+        # 1. 聚合多流作为当前卷积层的输入 (论文推荐简单平均)
+        x = streams.mean(dim=1)
+
+        # 2. 计算卷积路径 F(x)
+        out = self.relu(self.bn1(self.conv1(x)))
+        out = self.relu(self.bn2(self.conv2(out)))
+        out = self.avgpool(out)
+        fx = self.bn3(self.conv3(out))
+
+        # 3. 如果需要下采样，对所有并行流进行对齐
+        if self.downsample is not None:
+            # 对 B, n, C, H, W 降维处理，这里需要对每一条流应用下采样
+            B, N, C, H, W = streams.shape
+            streams = streams.view(B * N, C, H, W)
+            streams = self.downsample(streams)
+            _, new_C, new_H, new_W = streams.shape
+            streams = streams.view(B, N, new_C, new_H, new_W)
+
+        # 4. 通过 mHC 混合器更新多流状态
+        streams = self.mhc_mixer(streams, fx)
+
+        return streams
+
+
+class ModifiedResNetMHC(nn.Module):
+    def __init__(self, layers, output_dim, heads, image_size=224, width=64, n_streams=4):
+        super().__init__()
+        self.n_streams = n_streams
+
+        # Stem 部分 (保持单流)
+        self.conv1 = nn.Conv2d(3, width // 2, kernel_size=3, stride=2, padding=1, bias=False)
+        self.bn1 = nn.BatchNorm2d(width // 2)
+        self.conv2 = nn.Conv2d(width // 2, width // 2, kernel_size=3, padding=1, bias=False)
+        self.bn2 = nn.BatchNorm2d(width // 2)
+        self.conv3 = nn.Conv2d(width // 2, width, kernel_size=3, padding=1, bias=False)
+        self.bn3 = nn.BatchNorm2d(width)
+        self.relu = nn.ReLU(inplace=True)
+        self.avgpool = nn.AvgPool2d(2)
+
+        # Residual Layers (使用 mHCBottleneck)
+        self._inplanes = width
+        self.layer1 = self._make_layer(width, layers[0])
+        self.layer2 = self._make_layer(width * 2, layers[1], stride=2)
+        self.layer3 = self._make_layer(width * 4, layers[2], stride=2)
+        self.layer4 = self._make_layer(width * 8, layers[3], stride=2)
+
+        # Pooling 部分 (保持 MLA 或原 AttentionPool)
+        embed_dim = width * 32
+        self.attnpool = AttentionPool2d(image_size // 32, embed_dim, heads, output_dim)
+
+    def _make_layer(self, planes, blocks, stride=1):
+        layers = [mHCBottleneck(self._inplanes, planes, stride, n_streams=self.n_streams)]
+        self._inplanes = planes * mHCBottleneck.expansion
+        for _ in range(1, blocks):
+            layers.append(mHCBottleneck(self._inplanes, planes, n_streams=self.n_streams))
+        return nn.Sequential(*layers)
+
+    def forward(self, x):
+        # 1. Stem
+        x = self.relu(self.bn1(self.conv1(x)))
+        x = self.relu(self.bn2(self.conv2(x)))
+        x = self.relu(self.bn3(self.conv3(x)))
+        x = self.avgpool(x)
+
+        # 2. 初始化多流状态 [B, n_streams, C, H, W]
+        # 将 stem 的输出广播到 n 条流
+        streams = x.unsqueeze(1).repeat(1, self.n_streams, 1, 1, 1)
+
+        # 3. 通过 mHC Layers
+        streams = self.layer1(streams)
+        streams = self.layer2(streams)
+        streams = self.layer3(streams)
+        streams = self.layer4(streams)
+
+        # 4. 聚合多流进行最后的池化
+        x = streams.mean(dim=1)  # 融合所有并行路径的特征
+        x = self.attnpool(x)
+
+        return x
 class Bottleneck(nn.Module):
     expansion = 4
 

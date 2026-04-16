@@ -1,26 +1,32 @@
-BASE_PATH = "/data/wenxinma"
+BASE_PATH = "/data/sun"
 DATA_PATH = {
-    "Brain": f"{BASE_PATH}/data/MedAD/Brain_AD",
-    "Liver": f"{BASE_PATH}/data/MedAD/Liver_AD",
+    "Brain":  r"E:\datasets\DataSet\Brain_AD",
+    "Liver": r"E:\datasets\DataSet\Liver_AD",
+    "Gen_Liver": r"E:\datasets\DataSet\Gen_Liver_AD",
     "Retina": f"{BASE_PATH}/data/MedAD/Retina_RESC_AD",
-    "Colon_clinicDB": f"{BASE_PATH}/data/Colon/CVC-ClinicDB",
-    "Colon_colonDB": f"{BASE_PATH}/data/Colon/CVC-ColonDB",
-    "Colon_cvc300": f"{BASE_PATH}/data/Colon/CVC-300",
-    "Colon_Kvasir": f"{BASE_PATH}/data/Colon/Kvasir",
+    "Colon_clinicDB": r"E:\datasets\DataSet\CVC-ClinicDB",
+    "Colon_colonDB": r"E:\datasets\DataSet\CVC-ColonDB",
+    "Colon_cvc300": r"E:\datasets\DataSet\CVC-300",
+    "Colon_Kvasir": r"E:\datasets\DataSet\Kvasir",
     "BTAD": f"{BASE_PATH}/data/BTech_Dataset_transformed",
     "MPDD": f"{BASE_PATH}/data/MPDD",
     "MVTec": f"{BASE_PATH}/data/mvtec_ad",
     "VisA": f"{BASE_PATH}/data/VisA_20220922",
+    "Chest":r"E:\datasets\DataSet\Chest",
+    "Eye":r"E:\datasets\DataSet\Eye_AD"
 }
 
 CLASS_NAMES = {
     "Brain": ["Brain"],
     "Liver": ["Liver"],
     "Retina": ["Retina"],
+    "Gen_Liver": ["Liver"],
     "Colon_clinicDB": ["Colon_clinicDB"],
     "Colon_colonDB": ["Colon_colonDB"],
     "Colon_Kvasir": ["Kvasir"],
     "Colon_cvc300": ["CVC-300"],
+    "Chest":["Chest"],
+    "Eye":["Eye"],
     "MVTec": [
         "bottle",
         "cable",
@@ -63,13 +69,16 @@ CLASS_NAMES = {
     "BTAD": ["01", "02", "03"],
 }
 DOMAINS = {
+    "Eye":"Mdeical",
     "VisA": "Industrial",
     "BTAD": "Industrial",
     "MPDD": "Industrial",
     "MVTec": "Industrial",
     "Brain": "Medical",
     "Liver": "Medical",
+    "Gen_Liver":"Medical",
     "Retina": "Medical",
+    "Chest":"Medical",
     "Colon_clinicDB": "Medical",
     "Colon_colonDB": "Medical",
     "Colon_Kvasir": "Medical",
@@ -78,7 +87,9 @@ DOMAINS = {
 REAL_NAMES = {
     "Brain": {"Brain": "scan"},
     "Liver": {"Liver": "scan"},
+    "Gen_Liver": {"Liver": "scan"},
     "Retina": {"Retina": "scan"},
+    "Chest": {"Chest": "scan"},
     "MVTec": {
         "bottle": "dark bottle",
         "cable": "top view of three cables",
@@ -113,6 +124,7 @@ REAL_NAMES = {
     "Colon_clinicDB": {
         "Colon_clinicDB": "colon endoscopy image",
     },
+    "Eye": {"Eye":"eye image"},
     "Colon_colonDB": {
         "Colon_colonDB": "colon endoscopy image",
     },

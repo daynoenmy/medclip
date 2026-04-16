@@ -312,11 +312,11 @@ def visualize(
         image = cv2.resize(image, pixel_label.shape[-2:])
         save_image_list = [image]
 
-        if dataset_name == "MVTec":
-            damage_name, image_name = file.split("/")[-2:]
-            file_name = f"{damage_name}_{image_name}"
-        else:
-            raise NotImplementedError
+
+        damage_name, image_name = file.split("/")[-2:]
+        file_name = f"{damage_name}_{image_name}"
+
+
 
         save_image_list.append(cv2.cvtColor(pixel_label[idx, 0], cv2.COLOR_GRAY2RGB))
         save_image_list.append(cv2.cvtColor(pixel_preds[idx], cv2.COLOR_GRAY2RGB))
